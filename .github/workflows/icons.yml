@@ -1,0 +1,42 @@
+name: Icons
+on:
+  push:
+    paths: ['assets/logo.png']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: icons-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  regenerate:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Derive the SVG icon and component Resources copies from assets/logo.png
+        run: python scripts/generate_icons.py
+      - name: Commit regenerated icons back to the pushed branch
+        run: |
+          shopt -s nullglob
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/logo.svg
+          for path in llama-cpp/Resources/logo.png llama-cpp/Resources/logo.svg; do
+            git add "$path"
+          done
+          if git diff --cached --quiet; then
+            echo "Icons already match assets/logo.png."
+          else
+            git commit -m "Regenerate component icons from assets/logo.png"
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
