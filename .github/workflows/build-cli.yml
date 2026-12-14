@@ -96,13 +96,17 @@ jobs:
           echo "Upstream release: $RELEASE_TAG ($SHA)" \
             >> "$GITHUB_STEP_SUMMARY"
 
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" && "$CHANGED" == true ]]; then
+            echo "::warning::Upstream release $RELEASE_TAG is not bundled yet; dispatch Build CLI on main to build, sign and publish."
+          fi
+
           if [[ "$CHANGED" == false ]]; then
             echo "Already built. Skipping platform builds." \
               >> "$GITHUB_STEP_SUMMARY"
           fi
 
   macos:
-    if: needs.source.outputs.changed == 'true'
+    if: needs.source.outputs.changed == 'true' && github.event_name == 'workflow_dispatch'
     needs: source
     runs-on: macos-15
     timeout-minutes: 120
@@ -247,7 +251,7 @@ jobs:
           rm -f "$CERTIFICATE_PATH"
 
   windows:
-    if: needs.source.outputs.changed == 'true'
+    if: needs.source.outputs.changed == 'true' && github.event_name == 'workflow_dispatch'
     needs: source
     runs-on: windows-2022
     timeout-minutes: 120
@@ -361,9 +365,52 @@ jobs:
           path: dist/${{ matrix.folder }}/llama-server.exe
           if-no-files-found: error
 
+  windows-sign-intake:
+    if: needs.source.outputs.changed == 'true' && github.event_name == 'workflow_dispatch'
+    needs: [source, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+      artifact-digest: ${{ steps.unsigned.outputs.artifact-digest }}
+    steps:
+      - name: Download Windows x64 server
+        uses: actions/download-artifact@v4
+        with:
+          name: cli-Windows
+          path: unsigned/Windows
+
+      - name: Download Windows ARM64 server
+        uses: actions/download-artifact@v4
+        with:
+          name: cli-WindowsARM
+          path: unsigned/WindowsARM
+
+      - name: Upload exact unsigned artifact for central signing
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-sign:
+    if: needs.source.outputs.changed == 'true' && github.event_name == 'workflow_dispatch'
+    needs: [source, windows-sign-intake]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: miyako/4d-windows-signing/.github/workflows/sign-windows.yml@64b109de5473650452815bffe045dc2006abfaf4
+    with:
+      unsigned-artifact-id: ${{ needs.windows-sign-intake.outputs.artifact-id }}
+      unsigned-artifact-digest: ${{ needs.windows-sign-intake.outputs.artifact-digest }}
+
   replace-and-publish:
-    if: needs.source.outputs.changed == 'true'
-    needs: [source, macos, windows]
+    if: needs.source.outputs.changed == 'true' && github.event_name == 'workflow_dispatch'
+    needs: [source, macos, windows-sign]
     runs-on: macos-15
     permissions:
       contents: write
@@ -381,17 +428,42 @@ jobs:
           name: cli-macos
           path: llama-cpp/Resources/bin/macOS
 
-      - name: Download Windows x64 server
+      - name: Download centrally signed Windows servers
         uses: actions/download-artifact@v4
         with:
-          name: cli-Windows
-          path: llama-cpp/Resources/bin/Windows
+          name: windows-signed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: handoff
 
-      - name: Download Windows ARM64 server
-        uses: actions/download-artifact@v4
-        with:
-          name: cli-WindowsARM
-          path: llama-cpp/Resources/bin/WindowsARM
+      - name: Verify Authenticode and stage signed executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          def certificate_table(data):
+              offset = struct.unpack_from("<I", data, 0x3C)[0]
+              if data[offset:offset + 4] != b"PE\0\0":
+                  raise SystemExit("Not a PE executable")
+              magic = struct.unpack_from("<H", data, offset + 24)[0]
+              directory = offset + 24 + (112 if magic == 0x20B else 96)
+              return struct.unpack_from("<II", data, directory + 4 * 8)
+
+          for folder in ("Windows", "WindowsARM"):
+              original = (Path("handoff/original") / folder / "llama-server.exe").read_bytes()
+              signed = (Path("handoff/signed") / folder / "llama-server.exe").read_bytes()
+              offset, size = certificate_table(signed)
+              if offset == 0 or size == 0:
+                  raise SystemExit(f"{folder}: Authenticode signature is missing")
+              if signed == original:
+                  raise SystemExit(f"{folder}: signing did not alter the executable")
+              print(f"{folder}: certificate table {size} bytes at 0x{offset:x}")
+          PY
+          for folder in Windows WindowsARM; do
+            cp "handoff/signed/$folder/llama-server.exe" \
+              "llama-cpp/Resources/bin/$folder/llama-server.exe"
+          done
 
       - name: Commit bundled servers
         env:
