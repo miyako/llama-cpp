@@ -13,6 +13,13 @@ on:
           Leave empty to use latest.
         required: false
         type: string
+      force:
+        description: >-
+          Rebuild and sign the current upstream release
+          even if it is already bundled.
+        required: false
+        type: boolean
+        default: false
       mode:
         description: Component version increment
         required: true
@@ -46,6 +53,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_FORCE: ${{ inputs.force }}
         shell: bash
         run: |
           set -euo pipefail
@@ -87,6 +95,10 @@ jobs:
 
           if [[ "$CURRENT_SHA" == "$SHA" ]]; then
             CHANGED=false
+          fi
+
+          if [[ "$INPUT_FORCE" == "true" ]]; then
+            CHANGED=true
           fi
 
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
