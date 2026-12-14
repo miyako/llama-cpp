@@ -15,7 +15,7 @@
 		},
 		"hash": {
 			"github": "miyako/hash",
-			"version": "latest"
+			"tag": "20.0.1"
 		}
 	}
 }
