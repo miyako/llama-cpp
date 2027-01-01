@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,6 +30,41 @@ SUBMISSION = "11111111-2222-3333-4444-555555555555"
 
 
 class PublisherTests(unittest.TestCase):
+    def test_contents_layout_validation_refreshes_signing_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            component = root / "Components/llama-cpp.4dbase"
+            contents = component / "Contents"
+            for relative in release.CODE:
+                path = component / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"\xcf\xfa\xed\xfe" + relative.encode())
+            for platform in ("Windows", "WindowsARM"):
+                relative = Path("Resources/bin") / platform / "llama-server.exe"
+                for base in (contents, root / "llama-cpp"):
+                    path = base / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"windows-runtime")
+            archive_path = contents / "llama-cpp.4DZ"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("Project/DerivedData/CompiledCode/MX64 1", b"mac")
+                archive.writestr("Project/DerivedData/CompiledCode/IX64 1", b"windows")
+                archive.writestr("Project/dependencies.json", json.dumps(
+                    {"dependencies": {"hash": {"github": "miyako/hash", "tag": "20.0.1"}}}))
+            info = {"CFBundleShortVersionString": "21.0.0", "CFBundleVersion": "21.0.0"}
+            (root / "Info.plist").write_bytes(plistlib.dumps(info))
+            (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+            evidence = root / "evidence"
+            evidence.mkdir()
+            release.write_json(evidence / "pre-sign.json", {"component_files": {}})
+            with patch.object(release, "ROOT", root), patch.object(release, "COMPONENT", component), \
+                    patch.object(release, "EVIDENCE", evidence):
+                release.validate_component(component)
+                release.record_layout()
+            refreshed = json.loads((evidence / "pre-sign.json").read_text())
+            self.assertEqual(refreshed["component_files"], release.inventory(component))
+            self.assertIn("Contents/Info.plist", refreshed["component_files"])
+
     def test_identity_is_only_exactly_one_valid_imported_team(self):
         valid = f'  1) {FINGERPRINT} "{IDENTITY}"\n  1 valid identities found'
         self.assertEqual(signer.select_identity(valid, TEAM), (FINGERPRINT, IDENTITY))
@@ -188,6 +224,9 @@ class PublisherTests(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "pull_request"}):
             with self.assertRaisesRegex(release.GateError, "trusted main"):
                 release.publish(Path("unused"))
+        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "push"}):
+            with self.assertRaisesRegex(release.GateError, "trusted main"):
+                release.publish(Path("unused"))
 
     def test_publication_guards_and_draft_roundtrip(self):
         for failure in (None, "source-race", "release-race", "tag-exists", "wrong-parent",
@@ -214,7 +253,11 @@ class PublisherTests(unittest.TestCase):
                     if args[:3] == ("git", "rev-parse", "version^"):
                         return "wrong" if failure == "wrong-parent" else "source"
                     if args[:3] == ("git", "diff", "--name-only"):
-                        return "package.json\nREADME.md" if failure == "extra-change" else "package.json"
+                        return "Info.plist\npackage.json\nREADME.md" if failure == "extra-change" else "Info.plist\npackage.json"
+                    if args[:2] == ("git", "show") and args[2].endswith(":Info.plist"):
+                        version = "20.5.24" if args[2].startswith("source:") else "20.5.25"
+                        return plistlib.dumps({"CFBundleShortVersionString": version,
+                                               "CFBundleVersion": version, "CFBundleName": "fixture"}).decode()
                     if args[:2] == ("git", "show"):
                         package = {"version": "20.5.24" if args[2].startswith("source:") else "20.5.25"}
                         if failure == "package-change" and args[2].startswith("version:"):
@@ -291,6 +334,8 @@ class PublisherTests(unittest.TestCase):
         self.assertNotIn("CODESIGN_APPLE_ID", workflow)
         self.assertNotIn("continue-on-error", workflow)
         self.assertNotIn("deployment-release-assets@", workflow)
+        self.assertNotIn("github.event_name == 'push'", workflow)
+        self.assertIn("scripts/component-release.py record-layout", workflow)
         checks = (ROOT / ".github/workflows/test-publisher.yml").read_text()
         self.assertNotIn("secrets.", checks)
         self.assertNotIn("contents: write", checks)
@@ -334,8 +379,8 @@ class SigningPipelineTests(unittest.TestCase):
                 if label == "select imported identity":
                     return f'1) {FINGERPRINT} "{IDENTITY}"', ""
                 if label == "inspect original architectures":
-                    relative = ("Resources/bin/macOS/llama-server" if Path(command[-1]).name == "llama-server"
-                                else "Libraries/lib4d-arm64.dylib")
+                    relative = ("Contents/Resources/bin/macOS/llama-server" if Path(command[-1]).name == "llama-server"
+                                else "Contents/Libraries/lib4d-arm64.dylib")
                     return " ".join(sorted(release.CODE[relative])), ""
                 if label == "create ephemeral keychain":
                     Path(command[-1]).touch()
