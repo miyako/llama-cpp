@@ -1,14 +1,6 @@
 name: Publish
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '*/Project/Sources/**/*.4dm'
-      - '*/Project/Sources/*/*.4DForm'
-      - '*/Project/Sources/*.4DCatalog'
-      - '*/Project/Resources/**'
-      - '*/Resources/**'
   workflow_dispatch:
     inputs:
       use_self_hosted:
@@ -73,6 +65,10 @@ jobs:
           persist-credentials: false
       - name: Compile with structured status and retain nonfatal warnings
         run: python3 scripts/component-release.py build
+      - name: Convert component layout
+        uses: miyako/4D/.github/actions/component-layout@v1
+        with:
+          product_path: Components/llama-cpp.4dbase
       - name: Sign, notarize, staple and verify actual distribution
         env:
           APPLE_DEVELOPER_ID_CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE }}

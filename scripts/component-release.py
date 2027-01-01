@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 import sys
@@ -17,6 +18,10 @@ RELEASE = BUILD / "release"
 COMPONENT = ROOT / "Components/llama-cpp.4dbase"
 COMPILER = "b73a89a9eac2636f59bcbd020ccf0aad954cab64"
 CODE = {
+    "Contents/Libraries/lib4d-arm64.dylib": {"arm64"},
+    "Contents/Resources/bin/macOS/llama-server": {"arm64", "x86_64"},
+}
+LEGACY_CODE = {
     "Libraries/lib4d-arm64.dylib": {"arm64"},
     "Resources/bin/macOS/llama-server": {"arm64", "x86_64"},
 }
@@ -77,13 +82,19 @@ def prepare(mode):
     require(source == os.environ["GITHUB_SHA"], "Checkout does not match dispatched source")
     EVIDENCE.mkdir(parents=True, exist_ok=False)
     RELEASE.mkdir(parents=True, exist_ok=False)
+    plist_path = ROOT / "Info.plist"
+    plist = plistlib.loads(plist_path.read_bytes())
     package = json.loads((ROOT / "package.json").read_text())
     latest = json.loads(run("gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/latest"))
-    package["version"] = next_version(package["version"], latest["tag_name"], mode)
+    new_ver = next_version(plist["CFBundleShortVersionString"], latest["tag_name"], mode)
+    plist["CFBundleShortVersionString"] = new_ver
+    plist["CFBundleVersion"] = new_ver
+    plist_path.write_bytes(plistlib.dumps(plist))
+    package["version"] = new_ver
     write_json(ROOT / "package.json", package)
     run("git", "config", "--local", "user.name", "GitHub Action")
     run("git", "config", "--local", "user.email", "action@github.com")
-    run("git", "add", "--", "package.json")
+    run("git", "add", "--", "Info.plist", "package.json")
     run("git", "commit", "-m", package["version"],
         "-m", "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>")
     version_commit = run("git", "rev-parse", "HEAD")
@@ -117,7 +128,7 @@ def validate_component(component):
             with path.open("rb") as source:
                 if source.read(4) in MACHO:
                     code.add(path.relative_to(component).as_posix())
-    require(code == set(CODE), "Unexpected or missing macOS code object")
+    require(code in (set(CODE), set(LEGACY_CODE)), "Unexpected or missing macOS code object")
     archives = [p for p in component.iterdir() if p.suffix.lower() == ".4dz"]
     require(len(archives) == 1, "Expected exactly one compiled .4DZ")
     with zipfile.ZipFile(archives[0]) as archive:
