@@ -85,6 +85,9 @@ def prepare(mode):
     plist_path = ROOT / "Info.plist"
     plist = plistlib.loads(plist_path.read_bytes())
     package = json.loads((ROOT / "package.json").read_text())
+    require(plist.get("CFBundleVersion") == plist["CFBundleShortVersionString"]
+            and package.get("version") == plist["CFBundleShortVersionString"],
+            "Info.plist and package.json versions must be synchronized")
     latest = json.loads(run("gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/latest"))
     new_ver = next_version(plist["CFBundleShortVersionString"], latest["tag_name"], mode)
     plist["CFBundleShortVersionString"] = new_ver
@@ -119,6 +122,11 @@ def validate_compile(status):
     return diagnostics
 
 
+def resource_root(component):
+    contents = component / "Contents"
+    return contents if contents.is_dir() else component
+
+
 def validate_component(component):
     require(component.is_dir(), "Compiled component is absent")
     code = set()
@@ -129,7 +137,8 @@ def validate_component(component):
                 if source.read(4) in MACHO:
                     code.add(path.relative_to(component).as_posix())
     require(code in (set(CODE), set(LEGACY_CODE)), "Unexpected or missing macOS code object")
-    archives = [p for p in component.iterdir() if p.suffix.lower() == ".4dz"]
+    resources = resource_root(component)
+    archives = [p for p in resources.iterdir() if p.suffix.lower() == ".4dz"]
     require(len(archives) == 1, "Expected exactly one compiled .4DZ")
     with zipfile.ZipFile(archives[0]) as archive:
         names = archive.namelist()
@@ -142,7 +151,7 @@ def validate_component(component):
                 "Exact hash20.0.1 dependency changed")
     for platform in ("Windows", "WindowsARM"):
         relative = f"Resources/bin/{platform}/llama-server.exe"
-        require(sha256(component / relative) == sha256(ROOT / "llama-cpp" / relative),
+        require(sha256(resources / relative) == sha256(ROOT / "llama-cpp" / relative),
                 "Legacy Windows binary changed")
 
 
@@ -172,7 +181,7 @@ def build():
     warnings = validate_compile(json.loads(report.read_text()))
     print(f"Compile succeeded with {len(warnings)} acknowledged nonfatal warnings; retained verbatim.")
     validate_component(COMPONENT)
-    require(sha256(COMPONENT / "Resources/bin/macOS/llama-server")
+    require(sha256(resource_root(COMPONENT) / "Resources/bin/macOS/llama-server")
             == sha256(ROOT / "llama-cpp/Resources/bin/macOS/llama-server"),
             "Compiler modified or replaced the preserved macOS server")
     write_json(EVIDENCE / "pre-sign.json", {
@@ -181,6 +190,20 @@ def build():
         "tool4d_version_output": run(command[0], "--version"),
         "compiler_warning_count": len(warnings),
     })
+
+
+def record_layout():
+    """Refresh signing evidence after the external layout conversion."""
+    validate_component(COMPONENT)
+    contents = COMPONENT / "Contents"
+    require(contents.is_dir(), "Component layout conversion did not produce Contents")
+    packed_info = plistlib.loads((contents / "Info.plist").read_bytes())
+    source_info = plistlib.loads((ROOT / "Info.plist").read_bytes())
+    require(packed_info == source_info, "Contents/Info.plist differs from the authoritative plist")
+    evidence_path = EVIDENCE / "pre-sign.json"
+    evidence = json.loads(evidence_path.read_text())
+    evidence["component_files"] = inventory(COMPONENT)
+    write_json(evidence_path, evidence)
 
 
 def verify_handoff(folder, expected_source, expected_commit, expected_version, run_id, attempt):
@@ -208,8 +231,8 @@ def verify_handoff(folder, expected_source, expected_commit, expected_version, r
 
 def publish(handoff):
     require(os.environ["GITHUB_REF"] == "refs/heads/main"
-            and os.environ["GITHUB_EVENT_NAME"] in {"workflow_dispatch", "push"},
-            "Only trusted main publication is permitted")
+            and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch",
+            "Only trusted main dispatch publication is permitted")
     folder = handoff / "release"
     metadata = json.loads((handoff / "evidence/version.json").read_text())
     proof = verify_handoff(
@@ -222,12 +245,20 @@ def publish(handoff):
     require(commit == proof["version_commit"]
             and run("git", "rev-parse", f"{commit}^") == proof["source_revision"],
             "Version commit is not a direct child of reviewed source")
-    require(run("git", "diff", "--name-only", proof["source_revision"], commit) == "package.json",
-            "Version commit changed more than package.json")
+    changed = run("git", "diff", "--name-only", proof["source_revision"], commit).splitlines()
+    require(len(changed) == 2 and set(changed) == {"Info.plist", "package.json"},
+            "Version commit must change only Info.plist and package.json")
     original = json.loads(run("git", "show", f"{proof['source_revision']}:package.json"))
     versioned = json.loads(run("git", "show", f"{commit}:package.json"))
     original["version"] = proof["version"]
     require(original == versioned, "Version commit contains unexpected package changes")
+    original_info = plistlib.loads(run(
+        "git", "show", f"{proof['source_revision']}:Info.plist").encode("utf-8"))
+    versioned_info = plistlib.loads(run("git", "show", f"{commit}:Info.plist").encode("utf-8"))
+    expected_info = dict(original_info)
+    expected_info["CFBundleShortVersionString"] = proof["version"]
+    expected_info["CFBundleVersion"] = proof["version"]
+    require(expected_info == versioned_info, "Version commit contains unexpected plist changes")
     require(run("git", "ls-remote", "origin", "refs/heads/main").split()[0]
             == proof["source_revision"], "Main moved; dispatch a fresh candidate (no rebase/force)")
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -262,6 +293,7 @@ def main():
     prepare_parser = sub.add_parser("prepare")
     prepare_parser.add_argument("--mode", choices=["patch", "minor", "major"], required=True)
     sub.add_parser("build")
+    sub.add_parser("record-layout")
     publish_parser = sub.add_parser("publish")
     publish_parser.add_argument("--handoff", type=Path, required=True)
     args = parser.parse_args()
@@ -270,6 +302,8 @@ def main():
             prepare(args.mode)
         elif args.command == "build":
             build()
+        elif args.command == "record-layout":
+            record_layout()
         else:
             publish(args.handoff.resolve())
     except (GateError, OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as error:

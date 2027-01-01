@@ -26,7 +26,6 @@ concurrency:
 
 jobs:
   candidate:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted","macos"]') || fromJSON('["macos-latest"]') }}
     timeout-minutes: 40
     outputs:
@@ -69,6 +68,8 @@ jobs:
         uses: miyako/4D/.github/actions/component-layout@v1
         with:
           product_path: Components/llama-cpp.4dbase
+      - name: Record the converted layout as the signing input
+        run: python3 scripts/component-release.py record-layout
       - name: Sign, notarize, staple and verify actual distribution
         env:
           APPLE_DEVELOPER_ID_CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE }}
@@ -100,7 +101,7 @@ jobs:
 
   publish:
     needs: candidate
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish)
+    if: github.ref == 'refs/heads/main' && inputs.publish
     permissions:
       contents: write
     runs-on: macos-latest
